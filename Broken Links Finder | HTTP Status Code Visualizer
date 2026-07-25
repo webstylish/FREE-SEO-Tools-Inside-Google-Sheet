@@ -1,0 +1,491 @@
+var SETTINGS = {
+  inputColumn: 1,
+  statusColumn: 2,
+  nextStepColumn: 3,
+  headerRow: 1,
+  dashboardColumn: 6,
+  dashboardHeaderRow: 1,
+  redirectCheckerBaseUrl: 'https://bloggervoice.com/redirect-chain-checker/',
+  statusFilterHeader: 'HTTP Status',
+  countFilterHeader: 'Count',
+  showAllLabel: 'Show All',
+  totalLabel: 'Total URLs',
+  menuTitle: 'HTTP Status Checker'
+};
+
+var COLORS = {
+  success: '#b7e1cd',
+  redirect: '#fce8b2',
+  clientError: '#f4c7c3',
+  serverError: '#d9c2f0',
+  otherError: '#d9d9d9',
+  neutral: '#ffffff',
+  dashboardHeader: '#d0e0e3'
+};
+
+function onOpen() {
+  ensureSheetLayout_();
+
+  SpreadsheetApp.getUi()
+    .createMenu(SETTINGS.menuTitle)
+    .addItem('Run Scan', 'runScan')
+    .addItem('Refresh Dashboard', 'refreshDashboard')
+    .addItem('Show All', 'showAllRows')
+    .addItem('Clear Results', 'clearResults')
+    .addToUi();
+}
+
+function onSelectionChange(e) {
+  if (!e || !e.range) {
+    return;
+  }
+
+  var sheet = e.range.getSheet();
+  var row = e.range.getRow();
+  var column = e.range.getColumn();
+
+  if ((column !== SETTINGS.dashboardColumn && column !== SETTINGS.dashboardColumn + 1) || row <= SETTINGS.dashboardHeaderRow) {
+    return;
+  }
+
+  var value = String(sheet.getRange(row, SETTINGS.dashboardColumn).getDisplayValue()).trim();
+
+  if (!value) {
+    return;
+  }
+
+  if (value === SETTINGS.showAllLabel) {
+    showAllRows();
+    return;
+  }
+
+  if (value === SETTINGS.totalLabel) {
+    return;
+  }
+
+  showOnlyStatusRows_(sheet, value);
+}
+
+function runScan() {
+  var sheet = SpreadsheetApp.getActiveSheet();
+  ensureSheetLayout_(sheet);
+
+  var lastRow = getLastDataRowForColumn_(sheet, SETTINGS.inputColumn);
+  var startRow = SETTINGS.headerRow + 1;
+  var rowCount = Math.max(lastRow - SETTINGS.headerRow, 0);
+
+  if (rowCount === 0) {
+    refreshDashboard();
+    return;
+  }
+
+  clearOutputColumns_(sheet, startRow, rowCount);
+  showAllRows();
+
+  var urlValues = sheet.getRange(startRow, SETTINGS.inputColumn, rowCount, 1).getDisplayValues();
+  var counts = {};
+  var total = 0;
+
+  for (var i = 0; i < urlValues.length; i += 1) {
+    var url = String(urlValues[i][0]).trim();
+    var currentRow = startRow + i;
+    var result;
+
+    if (!url) {
+      writeRowResult_(sheet, currentRow, {
+        statusLabel: '',
+        nextStepLabel: '',
+        background: COLORS.neutral,
+        note: ''
+      }, '');
+      SpreadsheetApp.flush();
+      continue;
+    }
+
+    result = fetchStatus_(url);
+    writeRowResult_(sheet, currentRow, result, url);
+
+    if (result.statusLabel) {
+      counts[result.statusLabel] = (counts[result.statusLabel] || 0) + 1;
+      total += 1;
+      renderDashboard_(sheet, counts, total);
+    }
+
+    SpreadsheetApp.flush();
+  }
+
+  refreshDashboard();
+}
+
+function refreshDashboard() {
+  var sheet = SpreadsheetApp.getActiveSheet();
+  ensureSheetLayout_(sheet);
+
+  var summary = buildSummary_(sheet);
+  renderDashboard_(sheet, summary.counts, summary.total);
+}
+
+function showAllRows() {
+  var sheet = SpreadsheetApp.getActiveSheet();
+  var firstDataRow = SETTINGS.headerRow + 1;
+  var rowCount = sheet.getMaxRows() - SETTINGS.headerRow;
+
+  if (rowCount > 0) {
+    sheet.showRows(firstDataRow, rowCount);
+  }
+}
+
+function clearResults() {
+  var sheet = SpreadsheetApp.getActiveSheet();
+  var lastRow = Math.max(getLastDataRowForColumn_(sheet, SETTINGS.inputColumn), SETTINGS.headerRow + 1);
+  var rowCount = Math.max(lastRow - SETTINGS.headerRow, 0);
+
+  clearOutputColumns_(sheet, SETTINGS.headerRow + 1, rowCount);
+  clearDashboard_(sheet);
+  showAllRows();
+}
+
+function ensureSheetLayout_(sheet) {
+  var activeSheet = sheet || SpreadsheetApp.getActiveSheet();
+  var headerRange = activeSheet.getRange(SETTINGS.headerRow, 1, 1, 3);
+  var currentHeaders = headerRange.getDisplayValues()[0];
+  var desiredHeaders = ['URL', 'HTTP Status', 'Next Step'];
+  var shouldUpdateHeaders = false;
+  var i;
+
+  for (i = 0; i < desiredHeaders.length; i += 1) {
+    if (currentHeaders[i] !== desiredHeaders[i]) {
+      shouldUpdateHeaders = true;
+      break;
+    }
+  }
+
+  if (shouldUpdateHeaders) {
+    headerRange.setValues([desiredHeaders]).setFontWeight('bold');
+  }
+
+  activeSheet.setFrozenRows(1);
+}
+
+function clearOutputColumns_(sheet, startRow, rowCount) {
+  if (rowCount <= 0) {
+    return;
+  }
+
+  var outputRange = sheet.getRange(startRow, SETTINGS.statusColumn, rowCount, 2);
+  outputRange.clearContent();
+  outputRange.clearNote();
+  outputRange.setBackground(COLORS.neutral);
+}
+
+function clearDashboard_(sheet) {
+  var maxRows = Math.max(sheet.getMaxRows(), 50);
+  var dashboardRange = sheet.getRange(SETTINGS.dashboardHeaderRow, SETTINGS.dashboardColumn, maxRows, 2);
+
+  dashboardRange.clearContent();
+  dashboardRange.clearFormat();
+  dashboardRange.clearNote();
+}
+
+function writeRowResult_(sheet, row, result, url) {
+  var statusCell = sheet.getRange(row, SETTINGS.statusColumn);
+  var nextStepCell = sheet.getRange(row, SETTINGS.nextStepColumn);
+
+  statusCell.setValue(result.statusLabel);
+  statusCell.setBackground(result.background);
+  statusCell.setNote(result.note);
+
+  nextStepCell.setRichTextValue(buildNextStepRichText_(url, result));
+  nextStepCell.setBackground(result.background);
+  nextStepCell.setNote(result.note);
+}
+
+function fetchStatus_(url) {
+  if (!isValidUrl_(url)) {
+    return buildErrorResult_('Invalid URL');
+  }
+
+  try {
+    var response = UrlFetchApp.fetch(url, {
+      method: 'get',
+      followRedirects: false,
+      muteHttpExceptions: true
+    });
+    var statusCode = response.getResponseCode();
+    return buildStatusResult_(statusCode);
+  } catch (error) {
+    return buildErrorResult_(normalizeFetchError_(error));
+  }
+}
+
+function buildStatusResult_(statusCode) {
+  var code = Number(statusCode);
+
+  if (code >= 200 && code < 300) {
+    return {
+      statusLabel: String(code),
+      nextStepLabel: 'Healthy',
+      background: COLORS.success,
+      note: 'URL returned a successful response.'
+    };
+  }
+
+  if (code >= 300 && code < 400) {
+    return {
+      statusLabel: String(code),
+      nextStepLabel: 'View Redirect Chain',
+      background: COLORS.redirect,
+      note: 'Inspect the redirect path in BloggerVoice Redirect Chain Checker.'
+    };
+  }
+
+  if (code >= 400 && code < 500) {
+    return {
+      statusLabel: String(code),
+      nextStepLabel: 'Fix Broken URL',
+      background: COLORS.clientError,
+      note: 'This URL returned a client-side error.'
+    };
+  }
+
+  if (code >= 500 && code < 600) {
+    return {
+      statusLabel: String(code),
+      nextStepLabel: 'Check Server',
+      background: COLORS.serverError,
+      note: 'This URL returned a server-side error.'
+    };
+  }
+
+  return buildErrorResult_('Error');
+}
+
+function buildErrorResult_(message) {
+  return {
+    statusLabel: message,
+    nextStepLabel: 'Retry',
+    background: COLORS.otherError,
+    note: 'The request could not be completed.'
+  };
+}
+
+function buildNextStepRichText_(url, result) {
+  var builder = SpreadsheetApp.newRichTextValue().setText(result.nextStepLabel);
+
+  if (result.nextStepLabel === 'View Redirect Chain') {
+    builder.setLinkUrl(buildRedirectCheckerUrl_(url));
+  }
+
+  return builder.build();
+}
+
+function buildRedirectCheckerUrl_(url) {
+  if (!url) {
+    return SETTINGS.redirectCheckerBaseUrl;
+  }
+
+  return SETTINGS.redirectCheckerBaseUrl + '?url=' + encodeURIComponent(url);
+}
+
+function normalizeFetchError_(error) {
+  var message = error && error.message ? String(error.message) : 'Connection Failed';
+  var normalizedMessage = message.toLowerCase();
+
+  if (normalizedMessage.indexOf('timed out') !== -1) {
+    return 'Timeout';
+  }
+
+  if (normalizedMessage.indexOf('ssl') !== -1) {
+    return 'SSL Error';
+  }
+
+  if (normalizedMessage.indexOf('dns') !== -1 || normalizedMessage.indexOf('name or service not known') !== -1) {
+    return 'DNS Error';
+  }
+
+  if (normalizedMessage.indexOf('invalid') !== -1) {
+    return 'Invalid URL';
+  }
+
+  return 'Connection Failed';
+}
+
+function isValidUrl_(url) {
+  return /^https?:\/\/\S+$/i.test(url);
+}
+
+function buildSummary_(sheet) {
+  var lastRow = getLastDataRowForColumn_(sheet, SETTINGS.statusColumn);
+  var rowCount = Math.max(lastRow - SETTINGS.headerRow, 0);
+  var counts = {};
+  var total = 0;
+  var values;
+  var i;
+
+  if (rowCount === 0) {
+    return { counts: {}, total: 0 };
+  }
+
+  values = sheet.getRange(SETTINGS.headerRow + 1, SETTINGS.statusColumn, rowCount, 1).getDisplayValues();
+
+  for (i = 0; i < values.length; i += 1) {
+    var value = String(values[i][0]).trim();
+
+    if (!value) {
+      continue;
+    }
+
+    counts[value] = (counts[value] || 0) + 1;
+    total += 1;
+  }
+
+  return { counts: counts, total: total };
+}
+
+function renderDashboard_(sheet, counts, total) {
+  var dashboardRows = [[SETTINGS.statusFilterHeader, SETTINGS.countFilterHeader]];
+  var statuses = [];
+  var backgrounds;
+  var i;
+  var status;
+
+  for (status in counts) {
+    if (counts.hasOwnProperty(status)) {
+      statuses.push(status);
+    }
+  }
+
+  statuses.sort(compareStatuses_);
+
+  for (i = 0; i < statuses.length; i += 1) {
+    dashboardRows.push([statuses[i], counts[statuses[i]]]);
+  }
+
+  dashboardRows.push([SETTINGS.totalLabel, total]);
+  dashboardRows.push([SETTINGS.showAllLabel, '']);
+
+  clearDashboard_(sheet);
+
+  sheet.getRange(SETTINGS.dashboardHeaderRow, SETTINGS.dashboardColumn, dashboardRows.length, 2).setValues(dashboardRows);
+  sheet.getRange(SETTINGS.dashboardHeaderRow, SETTINGS.dashboardColumn, 1, 2)
+    .setFontWeight('bold')
+    .setBackground(COLORS.dashboardHeader);
+
+  if (dashboardRows.length > 1) {
+    backgrounds = buildDashboardBackgrounds_(dashboardRows.slice(1));
+    sheet.getRange(SETTINGS.dashboardHeaderRow + 1, SETTINGS.dashboardColumn, backgrounds.length, 2)
+      .setBackgrounds(backgrounds);
+  }
+
+  if (dashboardRows.length > 2) {
+    sheet.getRange(SETTINGS.dashboardHeaderRow + 1, SETTINGS.dashboardColumn, dashboardRows.length - 2, 2)
+      .setFontWeight('bold');
+  }
+
+  sheet.autoResizeColumns(SETTINGS.dashboardColumn, 2);
+}
+
+function compareStatuses_(left, right) {
+  var leftNumber = Number(left);
+  var rightNumber = Number(right);
+  var leftIsNumeric = !isNaN(leftNumber);
+  var rightIsNumeric = !isNaN(rightNumber);
+
+  if (leftIsNumeric && rightIsNumeric) {
+    return leftNumber - rightNumber;
+  }
+
+  if (leftIsNumeric) {
+    return -1;
+  }
+
+  if (rightIsNumeric) {
+    return 1;
+  }
+
+  if (left < right) {
+    return -1;
+  }
+
+  if (left > right) {
+    return 1;
+  }
+
+  return 0;
+}
+
+function buildDashboardBackgrounds_(rows) {
+  var backgrounds = [];
+  var i;
+
+  for (i = 0; i < rows.length; i += 1) {
+    var color = getBackgroundForDashboardStatus_(rows[i][0]);
+    backgrounds.push([color, color]);
+  }
+
+  return backgrounds;
+}
+
+function getBackgroundForDashboardStatus_(status) {
+  var numericStatus = Number(status);
+
+  if (!isNaN(numericStatus)) {
+    if (numericStatus >= 200 && numericStatus < 300) {
+      return COLORS.success;
+    }
+
+    if (numericStatus >= 300 && numericStatus < 400) {
+      return COLORS.redirect;
+    }
+
+    if (numericStatus >= 400 && numericStatus < 500) {
+      return COLORS.clientError;
+    }
+
+    if (numericStatus >= 500 && numericStatus < 600) {
+      return COLORS.serverError;
+    }
+  }
+
+  if (status === SETTINGS.totalLabel || status === SETTINGS.showAllLabel) {
+    return COLORS.neutral;
+  }
+
+  return COLORS.otherError;
+}
+
+function getLastDataRowForColumn_(sheet, column) {
+  var maxRows = sheet.getMaxRows();
+  var values = sheet.getRange(1, column, maxRows, 1).getDisplayValues();
+  var row;
+
+  for (row = values.length - 1; row >= 0; row -= 1) {
+    if (String(values[row][0]).trim()) {
+      return row + 1;
+    }
+  }
+
+  return SETTINGS.headerRow;
+}
+
+function showOnlyStatusRows_(sheet, statusValue) {
+  var lastRow = getLastDataRowForColumn_(sheet, SETTINGS.inputColumn);
+  var firstDataRow = SETTINGS.headerRow + 1;
+  var rowCount = Math.max(lastRow - SETTINGS.headerRow, 0);
+  var values;
+  var rowIndex;
+
+  showAllRows();
+
+  if (rowCount <= 0) {
+    return;
+  }
+
+  values = sheet.getRange(firstDataRow, SETTINGS.statusColumn, rowCount, 1).getDisplayValues();
+
+  for (rowIndex = 0; rowIndex < values.length; rowIndex += 1) {
+    if (String(values[rowIndex][0]).trim() !== String(statusValue)) {
+      sheet.hideRows(firstDataRow + rowIndex);
+    }
+  }
+}
